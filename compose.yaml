@@ -1,0 +1,13 @@
+services:
+  oylama:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3200}:80"
+    environment:
+      ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY tanimlayin}
+      DATA_DIR: /data
+    volumes:
+      - data:/data
+volumes:
+  data:
