@@ -7,7 +7,9 @@ services:
     environment:
       ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY tanimlayin}
       DATA_DIR: /data
+      TEAMS_FILE: /config/teams.json
     volumes:
       - data:/data
+      - ./config:/config:ro
 volumes:
   data:

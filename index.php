@@ -1,17 +1,34 @@
 <?php
 declare(strict_types=1);
 
-const TEAMS = [
-    'Bombus Arıları', 'cahiller', "Claude'un Askerleri", 'DİVALAR KOD YAZMAZ💅🏻🎀', 'Esecezzz', 'ezanvaktipro',
-    'göçenler', 'Kodumun Kodu 💥', 'Lülülü', 'OrisMango', 'takım ismini giriniz', 'Talos', 'tepeyi deldiren okçular',
-    'Terminatör', 'VantaForge', 'Yanlışlıkla Geldik', 'Yusuf-Levent-Miraç',
-];
 
 $adminKey = (string) getenv('ADMIN_KEY');
 $dataDir = getenv('DATA_DIR') ?: __DIR__;
 // The .php suffix and the exit guard keep the scores unreadable over HTTP even when stored next to this file.
 $dataFile = $dataDir . '/puanlar.data.php';
 const GUARD = "<?php exit; ?>\n";
+
+// Written on the server by kodlari-al.sh from the event database; holds team names and code digests, never in git.
+$teams = json_decode((string) @file_get_contents(getenv('TEAMS_FILE') ?: __DIR__ . '/config/teams.json'), true);
+if (!is_array($teams) || count($teams) < 2) {
+    http_response_code(503);
+    exit('Takim listesi yok: sunucuda ./kodlari-al.sh calistirin.');
+}
+define('TEAMS', array_column($teams, 'name'));
+define('HASHES', array_column($teams, 'hash'));
+
+/** The team a typed code belongs to; separators and letter case do not matter, like in the event app. */
+function teamOfCode(string $code): ?int
+{
+    $clean = strtoupper((string) preg_replace('/[\s\p{Pd}\x{2212}\x{00ad}\x{200b}-\x{200d}\x{2060}\x{feff}]+/u', '', $code));
+    $found = array_search(hash('sha256', $clean), HASHES, true);
+    return $found === false ? null : $found;
+}
+
+function setCode(string $code, int $expires): void
+{
+    setcookie('kod', $code, ['expires' => $expires, 'path' => '/', 'httponly' => true, 'samesite' => 'Lax']);
+}
 
 function h(string $s): string { return htmlspecialchars($s, ENT_QUOTES, 'UTF-8'); }
 
@@ -44,15 +61,6 @@ function withState(string $file, callable $change)
     return $result;
 }
 
-/** The team this browser already voted for, if that vote still exists. */
-function votedTeam(array $state): ?int
-{
-    $parts = explode('.', (string) ($_COOKIE['oy'] ?? ''), 2);
-    if (count($parts) !== 2 || !ctype_digit($parts[0])) return null;
-    $vote = $state['votes'][(int) $parts[0]] ?? null;
-    return $vote !== null && hash_equals($vote['t'], $parts[1]) ? (int) $parts[0] : null;
-}
-
 $isAdmin = $adminKey !== '' && isset($_GET['admin']) && is_string($_GET['admin']) && hash_equals($adminKey, $_GET['admin']);
 $error = '';
 
@@ -65,33 +73,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Location: ?admin=' . rawurlencode($adminKey), true, 303);
         exit;
     }
-    $error = withState($dataFile, function (array &$s) {
-        if (!$s['open']) return 'Puanlama kapalı.';
-        if (votedTeam($s) !== null) return 'Bu cihazdan zaten puan verildi.';
-        $me = $_POST['me'] ?? '';
-        if (!is_string($me) || !ctype_digit($me) || !isset(TEAMS[(int) $me])) return 'Kendi takımını seç.';
-        $me = (int) $me;
-        if (isset($s['votes'][$me])) return 'Takımın zaten puan vermiş. Yanlışlık varsa organizatöre söyle.';
-        $scores = [];
-        foreach (TEAMS as $i => $name) {
-            if ($i === $me) continue;
-            $v = $_POST['s'][$i] ?? '';
-            if (!in_array($v, ['1', '2', '3', '4', '5'], true)) return 'Puan verilmemiş takım var: ' . $name;
-            $scores[$i] = (int) $v;
-        }
-        $token = bin2hex(random_bytes(16));
-        $s['votes'][$me] = ['t' => $token, 's' => $scores];
-        setcookie('oy', $me . '.' . $token, ['expires' => time() + 86400 * 7, 'path' => '/', 'httponly' => true, 'samesite' => 'Lax']);
-        return '';
-    });
-    if ($error === '') {
+    if (isset($_POST['logout'])) {
+        setCode('', 1);
         header('Location: ?', true, 303);
         exit;
+    }
+    if (isset($_POST['code'])) {
+        $code = is_string($_POST['code']) ? substr(trim($_POST['code']), 0, 64) : '';
+        if (teamOfCode($code) === null) {
+            $error = 'Takım kodu yanlış. Yalnızca projesi olan takımlar puan verebilir.';
+        } else {
+            setCode($code, time() + 86400);
+            header('Location: ?', true, 303);
+            exit;
+        }
+    } else {
+        $me = teamOfCode((string) ($_COOKIE['kod'] ?? ''));
+        $error = withState($dataFile, function (array &$s) use ($me) {
+            if (!$s['open']) return 'Puanlama kapalı.';
+            if ($me === null) return 'Önce takım kodunla gir.';
+            if (isset($s['votes'][$me])) return 'Takımın zaten puan vermiş.';
+            $scores = [];
+            foreach (TEAMS as $i => $name) {
+                if ($i === $me) continue;
+                $v = $_POST['s'][$i] ?? '';
+                if (!in_array($v, ['1', '2', '3', '4', '5'], true)) return 'Puan verilmemiş takım var: ' . $name;
+                $scores[$i] = (int) $v;
+            }
+            $s['votes'][$me] = ['s' => $scores];
+            return '';
+        });
+        if ($error === '') {
+            header('Location: ?', true, 303);
+            exit;
+        }
     }
 }
 
 $state = withState($dataFile, function (array &$s) { return $s; });
-$mine = votedTeam($state);
+$me = teamOfCode((string) ($_COOKIE['kod'] ?? ''));
 header('Content-Type: text/html; charset=utf-8');
 header('Cache-Control: no-store');
 ?>
@@ -111,8 +131,8 @@ main{max-width:640px;margin:0 auto;padding:20px 16px 60px}
 .scores span{display:block;text-align:center;padding:12px 0;border-radius:8px;background:#1f2c4d;cursor:pointer;font-weight:700}
 .scores input:checked+span{background:#e0407b}
 .scores input:focus-visible+span{outline:2px solid #fff}
-select,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #33446e;background:#1f2c4d;color:#fff}
-select,.send{width:100%}
+select,input[name=code],button{font:inherit;padding:12px;border-radius:8px;border:1px solid #33446e;background:#1f2c4d;color:#fff}
+select,input[name=code],.send{box-sizing:border-box;width:100%}
 .send{background:#e0407b;border:0;font-weight:700;cursor:pointer;margin-top:10px}
 .error{background:#5c1830;padding:12px;border-radius:8px}
 table{width:100%;border-collapse:collapse}
@@ -146,22 +166,27 @@ td,th{padding:10px 6px;border-bottom:1px solid #223056;text-align:left;overflow-
       <strong><?= h(TEAMS[$i]) ?></strong><button name="delete" value="<?= (int) $i ?>">Puanlarını sil</button>
     </form>
   <?php endforeach ?>
-<?php elseif ($mine !== null): ?>
+<?php elseif ($me !== null && isset($state['votes'][$me])): ?>
   <h1>Puanların kaydedildi ✅</h1>
-  <p><b><?= h(TEAMS[$mine]) ?></b> adına puan verildi. Teşekkürler.</p>
+  <p><b><?= h(TEAMS[$me]) ?></b> adına puan verildi. Teşekkürler.</p>
+  <form method="post"><button name="logout" value="1">Takımdan çık</button></form>
 <?php elseif (!$state['open']): ?>
   <h1>Puanlama kapalı</h1>
+<?php elseif ($me === null): ?>
+  <h1>Takım koduyla gir</h1>
+  <?php if ($error !== ''): ?><p class="error"><?= h($error) ?></p><?php endif ?>
+  <form method="post">
+    <input name="code" required autocomplete="off" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX-XXXX" aria-label="Takım kodu">
+    <button class="send">Gir</button>
+  </form>
 <?php else: ?>
   <h1>Takımları puanla</h1>
-  <p>Her takıma 1-5 puan ver. Takım başına tek gönderim; sonradan değiştirilemez.</p>
+  <p><b><?= h(TEAMS[$me]) ?></b> olarak girdin. Her takıma 1-5 puan ver. Takım başına tek gönderim; değiştirilemez.</p>
   <?php if ($error !== ''): ?><p class="error"><?= h($error) ?></p><?php endif ?>
-  <form method="post" id="form">
-    <label for="me">Senin takımın</label>
-    <select name="me" id="me" required>
-      <option value="">Seç…</option>
-      <?php foreach (TEAMS as $i => $name): ?><option value="<?= $i ?>"><?= h($name) ?></option><?php endforeach ?>
-    </select>
+  <form method="post"><button name="logout" value="1">Takımdan çık</button></form>
+  <form method="post" id="form" data-me="<?= $me ?>" data-name="<?= h(TEAMS[$me]) ?>">
     <?php foreach (TEAMS as $i => $name): ?>
+    <?php if ($i === $me) continue; ?>
     <fieldset class="card" data-team="<?= $i ?>" style="margin-inline:0">
       <strong><?= h($name) ?></strong>
       <div class="scores">
@@ -173,21 +198,19 @@ td,th{padding:10px 6px;border-bottom:1px solid #223056;text-align:left;overflow-
     <button class="send">Puanları gönder</button>
   </form>
   <script>
-  const form = document.getElementById('form'), me = document.getElementById('me'), key = 'puan-taslak';
+  const form = document.getElementById('form'), key = `puan-taslak-${form.dataset.name}`;
   const cards = [...form.querySelectorAll('[data-team]')];
   // Scores survive a refresh or a closed tab until they are sent.
   let draft = {};
   try { draft = JSON.parse(localStorage.getItem(key)) || {}; } catch {}
   for (const [name, value] of Object.entries(draft)) {
-    if (name === 'me') me.value = value;
-    else { const input = form.querySelector(`input[name="${name}"][value="${value}"]`); if (input) input.checked = true; }
+    const input = form.querySelector(`input[name="${CSS.escape(name)}"][value="${CSS.escape(value)}"]`);
+    if (input) input.checked = true;
   }
   function update() {
     let left = 0;
     for (const card of cards) {
-      const own = card.dataset.team === me.value;
-      card.hidden = own; card.disabled = own;
-      if (!own && !card.querySelector('input:checked')) left++;
+      if (!card.querySelector('input:checked')) left++;
     }
     document.getElementById('left').textContent = left ? `${left} takım puan bekliyor.` : 'Hepsi puanlandı.';
   }
@@ -196,7 +219,7 @@ td,th{padding:10px 6px;border-bottom:1px solid #223056;text-align:left;overflow-
     update();
   });
   form.addEventListener('submit', (event) => {
-    if (!confirm(`“${me.selectedOptions[0].text}” adına gönderilsin mi? Değiştirilemez.`)) event.preventDefault();
+    if (!confirm(`“${form.dataset.name}” adına gönderilsin mi? Değiştirilemez.`)) event.preventDefault();
   });
   update();
   </script>
